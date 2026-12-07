@@ -1,160 +1,120 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed
-// 1/60 s steps (several in a slow frame, none in a fast one), and the renderer
-// paints what is there. The game moves between four screens: title, play,
-// paused and full time.
-//
-// ?seed=N fixes the match's random bounces. ?shot=start|play|goal|end (with
-// &seed=N) stages that scene instead of running the loop, paints it twice and
-// sets window.__shotReady for a screenshot.
-import { STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_GOAL, EVENT_KICK, EVENT_OVER, EVENT_SAVE } from './world.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_SWITCH, createInput } from './input.js';
-import { createAudio } from './audio.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+// Derby Senja — boot and the fixed-step loop.
+// One job: own the canvas, the clock and the wiring between input, world,
+// audio and render. ?shot=start|play|goal|end&seed=7 renders one frozen
+// deterministic frame and sets window.__shotReady for the screenshot run.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+import { STEP } from './config.js';
+import { createAudio } from './audio.js';
+import { createInput } from './input.js';
+import { drawWorld } from './render.js';
+import { sceneFor } from './shots.js';
+import {
+  createWorld, startMatch, stepWorld, switchControlled,
+} from './world.js';
 
 const params = new URLSearchParams(window.location.search);
+const seed = Number(params.get('seed') || 7) || 7;
 const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const ctx = canvas.getContext('2d');
+const input = createInput(canvas);
 const audio = createAudio();
+const world = createWorld(seed);
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.now);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function drainEvents() {
+  for (const event of world.events) {
+    if (event === 'kick') audio.kick();
+    else if (event === 'goal') audio.goal();
+    else if (event === 'save') { audio.save(); audio.roar(); }
+    else if (event === 'steal') audio.steal();
+    else if (event === 'whistle') audio.whistle(world.phase === 'end' ? 3 : 1);
   }
-  requestAnimationFrame(paint);
+  world.events.length = 0;
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let accumulator = 0;
+if (shot) {
+  // Screenshot mode: one deterministic frame, no loop, no sound.
+  const scene = sceneFor(shot, seed);
+  drawWorld(ctx, scene);
+  window.__shotReady = true;
+} else {
   let last = performance.now();
-  let shootHeld = false;
-
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    audio.unlock();
-    audio.click();
-    world.startMatch();
-    screen = SCREEN_PLAY;
-    announce('Playing. Senja FC against Ombak FC, two minutes.');
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    const [a, b] = world.state.score;
-    announce(`Full time. Senja FC ${a}, Ombak FC ${b}.`);
-  }
-
-  function handleEvents(events) {
-    if (events & EVENT_KICK) audio.kick(1);
-    if (events & EVENT_SAVE) audio.save();
-    if (events & EVENT_GOAL) {
-      audio.goal();
-      announce(`Goal! ${world.state.goalScorer}. ${world.state.score[0]}-${world.state.score[1]}.`);
-    }
-    if (events & EVENT_OVER) { audio.whistle(true); endGame(); }
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound off.' : 'Sound on.');
-    }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-    if (actions & ACTION_SWITCH && screen === SCREEN_PLAY) world.cycleControl();
-  }
-
-  function handleClick() {
-    const click = input.takeClick();
-    if (!click) return;
-    audio.unlock();
-    if (screen === SCREEN_TITLE || screen === SCREEN_OVER) { startGame(); return; }
-    if (screen !== SCREEN_PLAY) return;
-    // Clicking a teammate picks that shirt; clicking open pitch shoots toward it.
-    if (world.selectAt(click.x, click.y)) return;
-    const controlled = world.state.players[world.state.controlled];
-    if (world.state.carrier === controlled && controlled.kickCooldown <= 0) {
-      world.shootBall(controlled, click.y);
-      audio.kick(1);
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, null, false);
-      return;
-    }
-    const held = input.read();
-    // Space is a held key: fire once per press, not once per frame.
-    const shoot = held.shoot && !shootHeld;
-    shootHeld = held.shoot;
-    const frameInput = {
-      moveX: held.moveX, moveY: held.moveY,
-      sprint: held.sprint,
-      shoot,
-      pass: held.pass,
-      aimY: held.mouse.y,
-    };
-    const events = world.step(STEP, frameInput, false);
-    handleEvents(events);
-  }
+  let acc = 0;
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    const elapsed = Math.min(0.25, (now - last) / 1000);
     last = now;
-    handleActions();
-    handleClick();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
+    acc += elapsed;
+
+    input.poll();
+    const edges = input.consumeEdges();
+    if (edges.mutePressed) audio.toggleMute();
+    if (edges.enterPressed) {
+      audio.ensure();
+      if (world.phase === 'title') startMatch(world);
+      else if (world.phase === 'end') startMatch(world);
     }
-    renderer.draw(world.state, screen, now / 1000);
+    if (edges.pausePressed && (world.phase === 'play' || world.phase === 'paused')) {
+      world.phase = world.phase === 'play' ? 'paused' : 'play';
+      if (world.phase === 'play') audio.ensure();
+    }
+    if (edges.click) {
+      audio.ensure();
+      handleClick(edges.click);
+    }
+
+    while (acc >= STEP) {
+      if (world.phase === 'play') {
+        const controlled = world.players[world.controlled];
+        const move = {
+          mx: input.mx, my: input.my, sprint: input.sprint,
+          shoot: edges.shoot, pass: edges.pass, aimY: input.aimY,
+        };
+        // A click while carrying aims the next shot at that height.
+        if (edges.click && world.ball.owner === controlled) {
+          move.aimY = edges.click.y;
+        }
+        stepWorld(world, move, STEP);
+        edges.shoot = false;
+        edges.pass = false;
+      } else {
+        stepWorld(world, null, STEP);
+      }
+      if (edges.switchPressed && world.phase === 'play') {
+        switchControlled(world);
+        edges.switchPressed = false;
+      }
+      acc -= STEP;
+    }
+    drainEvents();
+    drawWorld(ctx, world);
   }
 
-  // Leaving the tab pauses a running game rather than letting the clock run unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
+  // Click: aim a shot when carrying, otherwise pick the team-mate nearest
+  // the click. On the title and full-time screens a click kicks off.
+  function handleClick(point) {
+    if (world.phase === 'title' || world.phase === 'end') {
+      startMatch(world);
+      return;
     }
-  });
+    if (world.phase !== 'play') return;
+    const controlled = world.players[world.controlled];
+    if (world.ball.owner === controlled) {
+      input.aimY = point.y;
+      return;
+    }
+    let best = null;
+    let bestD = Infinity;
+    for (const p of world.players) {
+      if (p.team !== 0 || p.role === 'GK') continue;
+      const d = Math.hypot(p.x - point.x, p.y - point.y);
+      if (d < bestD) { bestD = d; best = p; }
+    }
+    if (best && bestD < 90) world.controlled = world.players.indexOf(best);
+  }
 
-  announce('Derby Senja. Press Enter or click to kick off.');
+  // Keep the autopilot honest: it is only used for screenshots and tests.
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();

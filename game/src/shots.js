@@ -1,51 +1,77 @@
-// The screenshot scenes behind ?shot=start|play|goal|end. Each one plays the real
-// rules forward from a fresh world for a fixed number of steps, steered by the
-// same autopilot a scripted playthrough uses, so the frame is what a short
-// match really looks like and the same seed always gives the same frame.
-import { STEP } from './config.js';
-import { EVENT_GOAL, EVENT_OVER, autopilotInput } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Derby Senja — deterministic screenshot scenes for ?shot=.
+// One job: fast-forward a seeded world to the exact moment a screenshot
+// needs, then hand it back for one render. The autopilot plays both sides,
+// so every scene shows real football from the game's own code.
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 34;
-const GOAL_LIMIT_SECONDS = 150;
-const SAMPLE = STEP;
+import { STEP, PITCH_CENTER } from './config.js';
+import { autopilot, createWorld, startMatch, stepWorld } from './world.js';
 
-/**
- * Set `world` to the named scene (start, play, goal or end; any other name is
- * start) and return the screen to draw over it and the frozen clock time the
- * crowd animation uses, so the screenshot is identical every run.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'goal' && name !== 'end') {
-    for (let t = 0; t < START_SECONDS; t += SAMPLE) world.step(SAMPLE, null, false);
-    return { screen: SCREEN_TITLE, now: 5 };
+// Run the world headlessly at fixed steps. The autopilot drives the
+// controlled shirt; the AI drives the rest.
+function fastForward(world, seconds, stopWhen) {
+  const steps = Math.round(seconds / STEP);
+  for (let i = 0; i < steps; i++) {
+    const controlled = world.players[world.controlled];
+    const input = world.phase === 'play' ? autopilot(world, controlled) : null;
+    stepWorld(world, input, STEP);
+    if (stopWhen && stopWhen(world)) return true;
   }
-  world.startMatch();
-  if (name === 'play') {
-    // Mid-match open play: keep simulating past the 34 s mark until the game
-    // is in open play, never frozen on a goal celebration.
-    let elapsed = 0;
-    for (; elapsed < 90; elapsed += SAMPLE) {
-      world.step(SAMPLE, autopilotInput(world, 0), false);
-      if (elapsed >= PLAY_SECONDS && world.state.phase === 'play') break;
+  return false;
+}
+
+// Title after five seconds idle: the crowd has settled into its bounce.
+export function sceneStart(seed) {
+  const world = createWorld(seed);
+  fastForward(world, 5);
+  return world;
+}
+
+// Open mid-match play: never frozen on a goal banner, and never a kick-off
+// scrum either — wait for a real open moment, the ball owned and carried
+// away from the centre, so the teams read spread across the pitch.
+export function scenePlay(seed) {
+  const world = createWorld(seed);
+  startMatch(world);
+  const open = (w) => w.phase === 'play' && w.shootLockout <= 0 && w.ball.owner
+    && Math.abs(w.ball.x - PITCH_CENTER.x) > 140 && w.clock < 95; // mid-match, not kick-off
+  if (!fastForward(world, 110, open)) {
+    fastForward(world, 5, (w) => w.phase === 'play' && w.shootLockout <= 0);
+  }
+  return world;
+}
+
+// Frozen on the GOAL! banner, mid-celebration: run matches until one team
+// scores, then hold the banner halfway through its three seconds.
+export function sceneGoal(seed) {
+  let attempt = seed;
+  for (;;) {
+    const world = createWorld(attempt);
+    startMatch(world);
+    const scored = fastForward(world, 125, (w) => w.phase === 'goal');
+    if (scored) {
+      world.phaseT = 1.5;
+      return world;
     }
-    return { screen: SCREEN_PLAY, now: 34 };
+    attempt += 1; // a goalless derby: try the next seed, still deterministic
   }
-  if (name === 'goal') {
-    // Play until somebody scores, then freeze on the celebration banner.
-    for (let t = 0; t < GOAL_LIMIT_SECONDS; t += SAMPLE) {
-      const events = world.step(SAMPLE, autopilotInput(world, 0), false);
-      if (events & EVENT_GOAL) break;
-      if (events & EVENT_OVER) break;
-    }
-    return { screen: SCREEN_PLAY, now: 12 };
+}
+
+// The full-time screen: play the whole match out. The budget is generous
+// on purpose: each goal's three-second celebration runs on top of the
+// two-minute clock, so a high-scoring derby outlasts 130 seconds.
+export function sceneEnd(seed) {
+  const world = createWorld(seed);
+  startMatch(world);
+  fastForward(world, 220, (w) => w.phase === 'end');
+  return world;
+}
+
+export function sceneFor(name, seed) {
+  switch (name) {
+    case 'start': return sceneStart(seed);
+    case 'play': return scenePlay(seed);
+    case 'goal': return sceneGoal(seed);
+    case 'end': return sceneEnd(seed);
+    default: return sceneStart(seed);
   }
-  // end: play the whole match through to the final whistle.
-  for (let t = 0; t < 400; t += SAMPLE) {
-    const events = world.step(SAMPLE, autopilotInput(world, 0), false);
-    if (events & EVENT_OVER) break;
-  }
-  return { screen: SCREEN_OVER, now: 130 };
 }

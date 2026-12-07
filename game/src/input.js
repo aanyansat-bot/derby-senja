@@ -1,89 +1,71 @@
-// Derby Senja — keyboard and mouse, turned into one plain input object a frame.
-// WASD or arrows move the controlled shirt, Shift sprints, Space shoots toward
-// the goal, X passes to the best-placed teammate, left click shoots toward the
-// clicked spot (or selects a teammate when clicked), Tab switches shirts,
-// P pauses, M mutes, Enter starts or restarts.
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
-export const ACTION_SWITCH = 8;
-
-const MOVE_KEYS = {
-  KeyW: [0, -1], ArrowUp: [0, -1],
-  KeyS: [0, 1], ArrowDown: [0, 1],
-  KeyA: [-1, 0], ArrowLeft: [-1, 0],
-  KeyD: [1, 0], ArrowRight: [1, 0],
-};
+// Derby Senja — keyboard and mouse.
+// One job: turn device events into one plain input object per frame, with
+// edge-triggered presses (shoot, pass, switch, pause, enter, mute) that the
+// shell consumes exactly once. No game logic lives here.
 
 export function createInput(canvas) {
-  const held = new Set();
-  let actions = 0;
-  let click = null; // {x, y} in canvas pixels, consumed by the game loop
-  let mouse = { x: 0, y: 0 };
-
-  function onKeyDown(event) {
-    if (event.code === 'Space') event.preventDefault();
-    if (event.repeat) return;
-    held.add(event.code);
-    if (event.code === 'Space' || event.code === 'Enter') actions |= ACTION_CONFIRM;
-    if (event.code === 'KeyP' || event.code === 'Escape') actions |= ACTION_PAUSE;
-    if (event.code === 'KeyM') actions |= ACTION_MUTE;
-    if (event.code === 'Tab') { event.preventDefault(); actions |= ACTION_SWITCH; }
-  }
-  function onKeyUp(event) { held.delete(event.code); }
-  function onBlur() { held.clear(); }
-
-  function canvasPoint(event) {
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: (event.clientX - rect.left) * (canvas.width / rect.width),
-      y: (event.clientY - rect.top) * (canvas.height / rect.height),
-    };
-  }
-  function onMouseMove(event) { mouse = canvasPoint(event); }
-  function onMouseDown(event) {
-    if (event.button !== 0) return;
-    click = canvasPoint(event);
-  }
-
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  window.addEventListener('blur', onBlur);
-  canvas.addEventListener('mousemove', onMouseMove);
-  canvas.addEventListener('mousedown', onMouseDown);
-
-  function direction() {
-    let x = 0; let y = 0;
-    for (const code of held) {
-      const move = MOVE_KEYS[code];
-      if (move) { x += move[0]; y += move[1]; }
-    }
-    return { x, y };
-  }
-
-  return {
-    // The held movement and sprint state, read every frame.
-    read() {
-      const { x, y } = direction();
-      return {
-        moveX: x, moveY: y,
-        sprint: held.has('ShiftLeft') || held.has('ShiftRight'),
-        shoot: held.has('Space'),
-        pass: held.has('KeyX'),
-        mouse,
-      };
-    },
-    // Edge-triggered actions since the last call (confirm, pause, mute, switch).
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-    // The latest left click, if any, since the last call.
-    takeClick() {
-      const taken = click;
-      click = null;
-      return taken;
-    },
+  const keys = new Set();
+  const input = {
+    mx: 0, my: 0, sprint: false,
+    shoot: false, pass: false, aimY: undefined,
+    switchPressed: false, pausePressed: false,
+    enterPressed: false, mutePressed: false,
+    click: null, // { x, y } in canvas pixels, consumed once
   };
+
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) return;
+    keys.add(e.code);
+    if (e.code === 'Space') { input.shoot = true; e.preventDefault(); }
+    if (e.code === 'KeyX') input.pass = true;
+    if (e.code === 'Tab') { input.switchPressed = true; e.preventDefault(); }
+    if (e.code === 'KeyP') input.pausePressed = true;
+    if (e.code === 'Enter') input.enterPressed = true;
+    if (e.code === 'KeyM') input.mutePressed = true;
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  });
+  window.addEventListener('keyup', (e) => keys.delete(e.code));
+  window.addEventListener('blur', () => keys.clear());
+
+  canvas.addEventListener('mousedown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    input.click = {
+      x: ((e.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((e.clientY - rect.top) / rect.height) * canvas.height,
+    };
+  });
+
+  // Recompute the held direction each frame from the live key set.
+  input.poll = () => {
+    let mx = 0;
+    let my = 0;
+    if (keys.has('KeyW') || keys.has('ArrowUp')) my -= 1;
+    if (keys.has('KeyS') || keys.has('ArrowDown')) my += 1;
+    if (keys.has('KeyA') || keys.has('ArrowLeft')) mx -= 1;
+    if (keys.has('KeyD') || keys.has('ArrowRight')) mx += 1;
+    const mag = Math.hypot(mx, my);
+    input.mx = mag > 0 ? mx / mag : 0;
+    input.my = mag > 0 ? my / mag : 0;
+    input.sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  };
+
+  // Edge presses are consumed once per frame by the shell.
+  input.consumeEdges = () => {
+    const edges = {
+      shoot: input.shoot, pass: input.pass,
+      switchPressed: input.switchPressed, pausePressed: input.pausePressed,
+      enterPressed: input.enterPressed, mutePressed: input.mutePressed,
+      click: input.click,
+    };
+    input.shoot = false;
+    input.pass = false;
+    input.switchPressed = false;
+    input.pausePressed = false;
+    input.enterPressed = false;
+    input.mutePressed = false;
+    input.click = null;
+    return edges;
+  };
+
+  return input;
 }
