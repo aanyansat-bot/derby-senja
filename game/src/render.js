@@ -351,9 +351,16 @@ function drawFullTime(ctx, world) {
 }
 
 function drawHints(ctx) {
+  const text = 'WASD move · Shift sprint · Space shoot · X pass · Tab switch · P pause · M mute';
   ctx.textAlign = 'center';
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.textBaseline = 'bottom';
   ctx.font = '13px system-ui, sans-serif';
-  ctx.fillText('WASD move · Shift sprint · Space shoot · X pass · Tab switch · P pause · M mute', 640, 700);
+  // Dark pill behind the line so it stays readable over the crowd dots.
+  const w = ctx.measureText(text).width + 28;
+  ctx.fillStyle = 'rgba(10, 14, 24, 0.6)';
+  roundRect(ctx, 640 - w / 2, 691, w, 22, 11);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  // Bottom-anchored at y=708: the whole line ends 12 px above the canvas edge.
+  ctx.fillText(text, 640, 708);
 }
